@@ -31,6 +31,7 @@ pub enum MaskType {
 
 struct Repr<'a> {
     obj_id: ObjectIdentifier,
+    dict_key: u128,
     group: FormXObject<'a>,
     mask_type: MaskType,
     parent_resources: Resources<'a>,
@@ -46,8 +47,11 @@ struct Repr<'a> {
 
 impl Hash for Repr<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.obj_id.hash(state);
+        // Masks with the same group can differ in their type, backdrop or transfer function,
+        // and shadings in the group fill the bbox that was current when the mask was set.
+        self.dict_key.hash(state);
         self.root_transform.cache_key().hash(state);
+        self.bbox.cache_key().hash(state);
     }
 }
 
@@ -81,8 +85,6 @@ impl<'a> SoftMask<'a> {
         context: &Context<'a>,
         parent_resources: Resources<'a>,
     ) -> Option<Self> {
-        // TODO: With this setup, if there is a luminosity mask and alpha mask pointing to the
-        // same xobject, the ID will be the same.
         let obj_id = dict.get_ref(G)?.into();
         let group_stream = dict.get::<Stream<'_>>(G)?;
         let group = FormXObject::new(&group_stream)?;
@@ -114,6 +116,7 @@ impl<'a> SoftMask<'a> {
 
         Some(Self(Rc::new(Repr {
             obj_id,
+            dict_key: dict.cache_key(),
             group,
             mask_type,
             root_transform: context.ctm(),
