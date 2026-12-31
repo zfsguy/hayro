@@ -43,6 +43,7 @@ use hayro_interpret::hayro_syntax::page::Page;
 use hayro_interpret::util::{RectExt, TransformExt, x_y_advances};
 use hayro_interpret::{BlendMode, Context, DrawMode, DrawProps, ImageDrawProps, TransparencyGroup};
 use hayro_interpret::{ClipPath, Path, interpret_page};
+use image_cache::ImageCache;
 use kurbo::{Affine, Rect};
 use rustc_hash::FxHashMap;
 use std::cell::RefCell;
@@ -61,6 +62,7 @@ mod clip;
 mod glyph;
 mod glyph_cache;
 mod image;
+mod image_cache;
 mod mask;
 mod paint;
 mod path;
@@ -160,6 +162,7 @@ pub struct RenderCache<'a> {
     pub(crate) interpreter_cache: InterpreterCache<'a>,
     pub(crate) outline_cache: RefCell<OutlineCache>,
     pub(crate) glyph_cache: RefCell<GlyphCache>,
+    pub(crate) image_cache: RefCell<ImageCache>,
     pub(crate) hinting_cache: HintingCache,
 }
 
@@ -219,6 +222,7 @@ struct GlobalState<'a> {
     level: Level,
     outline_cache: &'a RefCell<OutlineCache>,
     glyph_cache: &'a RefCell<GlyphCache>,
+    image_cache: &'a RefCell<ImageCache>,
     hinting_cache: &'a HintingCache,
     settings: RenderSettings,
 }
@@ -229,6 +233,7 @@ impl<'a> GlobalState<'a> {
             level: Level::new(),
             outline_cache: &cache.outline_cache,
             glyph_cache: &cache.glyph_cache,
+            image_cache: &cache.image_cache,
             hinting_cache: &cache.hinting_cache,
             settings: *settings,
         }

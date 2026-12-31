@@ -1,9 +1,11 @@
 use crate::Renderer;
+use crate::image_cache::{CachedImage, ImageKey, ImageLayer};
 use crate::resize::{resize_luma, resize_rgb_to_rgba};
 use fearless_simd::{Level, Select, Simd, SimdBase, SimdInto, mask8x32, u8x32, u16x16};
 use hayro_interpret::util::x_y_advances;
-use hayro_interpret::{ImageData, ImageDrawProps, LumaData, Paint};
+use hayro_interpret::{CacheKey, ImageData, ImageDrawProps, LumaData, Paint};
 use kurbo::{Affine, Point, Rect};
+use std::rc::Rc;
 use std::sync::Arc;
 use vello_cpu::peniko::{Compose, Fill, ImageQuality, ImageSampler, Mix};
 use vello_cpu::{Image, ImageSource, Mask, PixelMetadata, Pixmap, peniko};
@@ -20,103 +22,212 @@ impl Renderer<'_> {
         }
 
         self.apply_image_props(&props);
-        let mut transform = props.transform;
+        let transform = props.transform;
         self.ctx.set_paint_transform(Affine::IDENTITY);
         self.ctx.set_aliasing_threshold(Some(1));
 
-        let (x, y) = x_y_advances(&transform);
-        let target_width = (x.length() * image.width() as f64).ceil() as u32;
-        let target_height = (y.length() * image.height() as f64).ceil() as u32;
+        match &image {
+            hayro_interpret::Image::Stencil(s) => match s.paint() {
+                Paint::Color(c) => {
+                    let [r, g, b, alpha] = c.to_rgba().to_rgba8();
 
-        match image {
-            hayro_interpret::Image::Stencil(s) => {
-                s.with_stencil(
-                    |stencil, paint| {
-                        transform *= Affine::scale_non_uniform(
-                            stencil.scale_factors.0 as f64,
-                            stencil.scale_factors.1 as f64,
+                    let blend_mode = self.ctx.blend_mode();
+                    let push_layer = alpha != 255 || blend_mode != peniko::BlendMode::default();
+                    if push_layer {
+                        self.ctx.push_layer(
+                            None,
+                            Some(blend_mode),
+                            Some(alpha as f32 / 255.0),
+                            None,
+                            None,
                         );
+                    }
+                    let old_rule = *self.ctx.fill_rule();
+                    self.ctx.set_fill_rule(Fill::NonZero);
 
-                        match paint {
-                            Paint::Color(c) => {
-                                let color = c.to_rgba().to_rgba8();
-                                let alpha = color[3];
+                    self.draw_cached_image(&image, Some([r, g, b]), transform);
 
-                                let blend_mode = self.ctx.blend_mode();
-                                let push_layer =
-                                    alpha != 255 || blend_mode != peniko::BlendMode::default();
-                                self.ctx.set_transform(transform);
-                                if push_layer {
-                                    self.ctx.push_layer(
-                                        None,
-                                        Some(blend_mode),
-                                        Some(alpha as f32 / 255.0),
-                                        None,
-                                        None,
-                                    );
-                                }
-                                let old_rule = *self.ctx.fill_rule();
-                                self.ctx.set_fill_rule(Fill::NonZero);
+                    if push_layer {
+                        self.ctx.pop_layer();
+                    }
 
-                                self.draw_colored_alpha([color[0], color[1], color[2]], stencil);
+                    self.ctx.set_fill_rule(old_rule);
+                }
+                paint @ Paint::Pattern(_) => {
+                    let (width, height) = (self.ctx.width(), self.ctx.height());
+                    let mask_pix = self.render_offscreen(width, height, |r| {
+                        r.draw_cached_image(&image, Some([255; 3]), transform);
+                    });
 
-                                if push_layer {
-                                    self.ctx.pop_layer();
-                                }
+                    self.ctx.push_layer(
+                        None,
+                        Some(self.ctx.blend_mode()),
+                        None,
+                        Some(Mask::new_luminance(&mask_pix)),
+                        None,
+                    );
+                    self.ctx.set_transform(transform);
+                    self.with_paint(paint, || local, false, |r| r.ctx.fill_rect(&local));
 
-                                self.ctx.set_fill_rule(old_rule);
-                            }
-                            Paint::Pattern(_) => {
-                                let (width, height) = (self.ctx.width(), self.ctx.height());
-                                let stencil_rect = Rect::new(
-                                    0.0,
-                                    0.0,
-                                    stencil.width as f64,
-                                    stencil.height as f64,
-                                );
-                                let mask_pix = self.render_offscreen(width, height, |r| {
-                                    r.ctx.set_transform(transform);
-                                    r.draw_colored_alpha([255; 3], stencil);
-                                });
-
-                                self.ctx.push_layer(
-                                    None,
-                                    Some(self.ctx.blend_mode()),
-                                    None,
-                                    Some(Mask::new_luminance(&mask_pix)),
-                                    None,
-                                );
-                                self.ctx.set_transform(transform);
-                                let bbox = || stencil_rect;
-                                self.with_paint(paint, bbox, false, |r| {
-                                    r.ctx.fill_rect(&stencil_rect);
-                                });
-
-                                self.ctx.pop_layer();
-                            }
-                        };
-                    },
-                    Some((target_width, target_height)),
-                );
-            }
-            hayro_interpret::Image::Raster(r) => {
-                r.with_rgba(
-                    |image, alpha| {
-                        let (sx, sy) = image.scale_factors();
-                        transform *= Affine::scale_non_uniform(sx as f64, sy as f64);
-                        self.ctx.set_transform(transform);
-                        self.draw_raster(image, alpha);
-                    },
-                    Some((target_width, target_height)),
-                );
-            }
+                    self.ctx.pop_layer();
+                }
+            },
+            hayro_interpret::Image::Raster(_) => self.draw_cached_image(&image, None, transform),
         }
 
         self.ctx
             .set_aliasing_threshold(self.global.settings.aliasing_threshold);
     }
 
-    fn draw_raster(&mut self, image: ImageData, alpha: Option<LumaData>) {
+    fn draw_cached_image(
+        &mut self,
+        image: &hayro_interpret::Image<'_, '_>,
+        stencil_color: Option<[u8; 3]>,
+        transform: Affine,
+    ) {
+        let (x, y) = x_y_advances(&transform);
+        let target_width = (x.length() * image.width() as f64).ceil() as u32;
+        let target_height = (y.length() * image.height() as f64).ceil() as u32;
+        let target_size = (target_width, target_height);
+        let key = ImageKey {
+            image: image.cache_key(),
+            target_size,
+            stencil_color,
+            force_interpolation: self.global.settings.force_image_interpolation,
+            in_type3_glyph: self.in_type3_glyph,
+        };
+
+        let cached = self
+            .global
+            .image_cache
+            .borrow()
+            .get(&key, |layer| self.is_reusable(layer, transform));
+        let cached = match cached {
+            Some(cached) => cached,
+            None => {
+                let Some(prepared) =
+                    self.prepare_image(image, target_size, stencil_color, transform)
+                else {
+                    return;
+                };
+                let prepared = Rc::new(prepared);
+                self.global
+                    .image_cache
+                    .borrow_mut()
+                    .insert(key, prepared.clone());
+                prepared
+            }
+        };
+
+        let Some(mask) = &cached.mask else {
+            self.draw_layer(&cached.color, transform);
+
+            return;
+        };
+
+        self.ctx.push_layer(None, None, None, None, None);
+        self.draw_layer(&cached.color, transform);
+        self.ctx.push_layer(
+            None,
+            Some(peniko::BlendMode::new(Mix::Normal, Compose::DestIn)),
+            None,
+            None,
+            None,
+        );
+        self.draw_layer(mask, transform);
+        self.ctx.pop_layer();
+        self.ctx.pop_layer();
+    }
+
+    fn draw_layer(&mut self, layer: &ImageLayer, transform: Affine) {
+        let transform = transform * layer.scale;
+        let mut area = Rect::new(
+            0.0,
+            0.0,
+            layer.decoded_size.0 as f64,
+            layer.decoded_size.1 as f64,
+        );
+        let ((width, height), mut image_transform) = self
+            .resize_target(layer.decoded_size, transform)
+            .map_or((layer.decoded_size, transform), |t| (t.size, t.transform));
+
+        if self.in_type3_glyph {
+            area = area.inflate(
+                2.0 * area.width() / width as f64,
+                2.0 * area.height() / height as f64,
+            );
+            image_transform *= Affine::translate((-2.0, -2.0));
+        }
+
+        let image = Image {
+            image: ImageSource::Pixmap(layer.pixmap.clone()),
+            sampler: ImageSampler {
+                x_extend: peniko::Extend::Pad,
+                y_extend: peniko::Extend::Pad,
+                quality: layer.quality,
+                alpha: 1.0,
+            },
+        };
+
+        self.ctx.set_transform(transform);
+        self.ctx
+            .set_paint_transform(transform.inverse() * image_transform);
+        self.ctx.set_paint(image);
+        self.ctx.fill_rect(&area);
+        self.ctx.set_paint_transform(Affine::IDENTITY);
+    }
+
+    // The resized size also depends on the position, which is not part of the key.
+    fn is_reusable(&self, layer: &ImageLayer, transform: Affine) -> bool {
+        let target = self.resize_target(layer.decoded_size, transform * layer.scale);
+
+        target.map(|t| t.size) == layer.resized_size
+    }
+
+    fn prepare_image(
+        &self,
+        image: &hayro_interpret::Image<'_, '_>,
+        target_size: (u32, u32),
+        stencil_color: Option<[u8; 3]>,
+        transform: Affine,
+    ) -> Option<CachedImage> {
+        let mut prepared = None;
+
+        match image {
+            hayro_interpret::Image::Stencil(s) => s.with_stencil(
+                |stencil, _| {
+                    let color = stencil_color.unwrap_or_default();
+                    let (sx, sy) = stencil.scale_factors;
+                    let scale = Affine::scale_non_uniform(sx as f64, sy as f64);
+
+                    prepared = Some(CachedImage {
+                        color: self.prepare_colored_alpha(color, stencil, transform, scale),
+                        mask: None,
+                    });
+                },
+                Some(target_size),
+            ),
+            hayro_interpret::Image::Raster(r) => r.with_rgba(
+                |image, alpha| {
+                    let (sx, sy) = image.scale_factors();
+                    let scale = Affine::scale_non_uniform(sx as f64, sy as f64);
+
+                    prepared = Some(self.prepare_raster(image, alpha, transform, scale));
+                },
+                Some(target_size),
+            ),
+        }
+
+        prepared
+    }
+
+    fn prepare_raster(
+        &self,
+        image: ImageData,
+        alpha: Option<LumaData>,
+        transform: Affine,
+        scale: Affine,
+    ) -> CachedImage {
         let force_interpolation = self.global.settings.force_image_interpolation;
         let interpolate = image.interpolate() || force_interpolation;
         let size = (image.width(), image.height());
@@ -126,12 +237,21 @@ impl Renderer<'_> {
                 if (alpha.width, alpha.height) != size
                     || (alpha.interpolate || force_interpolation) != interpolate =>
             {
-                return self.draw_raster_with_alpha_mask(image, alpha);
+                let mask_scale = scale
+                    * Affine::scale_non_uniform(
+                        image.width() as f64 / alpha.width as f64,
+                        image.height() as f64 / alpha.height as f64,
+                    );
+
+                return CachedImage {
+                    mask: Some(self.prepare_colored_alpha([0; 3], alpha, transform, mask_scale)),
+                    ..self.prepare_raster(image, None, transform, scale)
+                };
             }
             alpha => alpha,
         };
 
-        let target = self.resize_target(size);
+        let target = self.resize_target(size, transform * scale);
         let has_alpha = alpha.is_some();
         let level = self.global.level;
 
@@ -217,13 +337,29 @@ impl Renderer<'_> {
             },
         };
 
-        self.draw_premultiplied(rgba, size, target, interpolate, has_alpha);
+        CachedImage {
+            color: self.prepare_layer(
+                rgba,
+                size,
+                target.map(|t| t.size),
+                interpolate,
+                has_alpha,
+                scale,
+            ),
+            mask: None,
+        }
     }
 
-    fn draw_colored_alpha(&mut self, color: [u8; 3], alpha: LumaData) {
+    fn prepare_colored_alpha(
+        &self,
+        color: [u8; 3],
+        alpha: LumaData,
+        transform: Affine,
+        scale: Affine,
+    ) -> ImageLayer {
         let interpolate = alpha.interpolate || self.global.settings.force_image_interpolation;
         let size = (alpha.width, alpha.height);
-        let target = self.resize_target(size);
+        let target = self.resize_target(size, transform * scale);
 
         let alpha = match target {
             Some(target) => resize_luma(self.global.level, &alpha.data, size, target.size),
@@ -234,37 +370,14 @@ impl Renderer<'_> {
         let mut rgba = alpha.iter().flat_map(|a| [r, g, b, *a]).collect::<Vec<_>>();
         premultiply_rgba(self.global.level, &mut rgba);
 
-        self.draw_premultiplied(rgba, size, target, interpolate, true);
+        self.prepare_layer(rgba, size, target.map(|t| t.size), interpolate, true, scale)
     }
 
-    fn draw_raster_with_alpha_mask(&mut self, image: ImageData, alpha: LumaData) {
-        let image_transform = *self.ctx.transform();
-        let mask_transform = image_transform
-            * Affine::scale_non_uniform(
-                image.width() as f64 / alpha.width as f64,
-                image.height() as f64 / alpha.height as f64,
-            );
-
-        self.ctx.push_layer(None, None, None, None, None);
-        self.ctx.set_transform(image_transform);
-        self.draw_raster(image, None);
-
-        self.ctx.push_layer(
-            None,
-            Some(peniko::BlendMode::new(Mix::Normal, Compose::DestIn)),
-            None,
-            None,
-            None,
-        );
-        self.ctx.set_transform(mask_transform);
-        self.draw_colored_alpha([0; 3], alpha);
-        self.ctx.pop_layer();
-        self.ctx.pop_layer();
-        self.ctx.set_transform(image_transform);
-    }
-
-    fn resize_target(&self, (width, height): (u32, u32)) -> Option<ResizeTarget> {
-        let transform = *self.ctx.transform();
+    fn resize_target(
+        &self,
+        (width, height): (u32, u32),
+        transform: Affine,
+    ) -> Option<ResizeTarget> {
         let (x, y) = x_y_advances(&transform);
         let (x, y) = (x.length(), y.length());
 
@@ -296,29 +409,25 @@ impl Renderer<'_> {
         })
     }
 
-    fn draw_premultiplied(
-        &mut self,
+    fn prepare_layer(
+        &self,
         mut rgba: Vec<u8>,
-        (mut width, mut height): (u32, u32),
-        target: Option<ResizeTarget>,
+        decoded_size: (u32, u32),
+        resized_size: Option<(u32, u32)>,
         interpolate: bool,
         mut may_have_transparency: bool,
-    ) {
+        scale: Affine,
+    ) -> ImageLayer {
         let mut quality = if interpolate {
             ImageQuality::Medium
         } else {
             ImageQuality::Low
         };
-        let mut transform = *self.ctx.transform();
-        let mut area = Rect::new(0.0, 0.0, width as f64, height as f64);
 
-        if let Some(target) = target {
-            (width, height) = target.size;
-            transform = target.transform;
+        let (mut width, mut height) = resized_size.unwrap_or(decoded_size);
 
-            if self.in_type3_glyph {
-                quality = ImageQuality::High;
-            }
+        if resized_size.is_some() && self.in_type3_glyph {
+            quality = ImageQuality::High;
         }
 
         // Pad Type3 glyph images with transparent pixels so edge sampling doesn't make them look bold.
@@ -333,13 +442,8 @@ impl Renderer<'_> {
             }
 
             padded_image.extend(vec![0; (4 * width as usize + 16) * 2]);
-            area = area.inflate(
-                2.0 * area.width() / width as f64,
-                2.0 * area.height() / height as f64,
-            );
             width += 4;
             height += 4;
-            transform *= Affine::translate((-2.0, -2.0));
             may_have_transparency = true;
 
             rgba = padded_image;
@@ -355,21 +459,13 @@ impl Renderer<'_> {
             },
         );
 
-        let image = Image {
-            image: ImageSource::Pixmap(Arc::new(pixmap)),
-            sampler: ImageSampler {
-                x_extend: peniko::Extend::Pad,
-                y_extend: peniko::Extend::Pad,
-                quality,
-                alpha: 1.0,
-            },
-        };
-
-        self.ctx
-            .set_paint_transform(self.ctx.transform().inverse() * transform);
-        self.ctx.set_paint(image);
-        self.ctx.fill_rect(&area);
-        self.ctx.set_paint_transform(Affine::IDENTITY);
+        ImageLayer {
+            pixmap: Arc::new(pixmap),
+            quality,
+            decoded_size,
+            resized_size,
+            scale,
+        }
     }
 }
 

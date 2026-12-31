@@ -7,6 +7,7 @@ use crate::context::Context;
 use crate::device::Device;
 use crate::function::ActiveTransferFunction;
 use crate::interpret::state::PaintTarget;
+use crate::util::hash128;
 use crate::{
     BlendMode, CacheKey, Image, ImageDrawProps, LumaData, RasterImage, StencilImage,
     TransparencyGroup,
@@ -21,6 +22,7 @@ pub(crate) struct ImageXObject<'a> {
     width: u32,
     height: u32,
     pub(crate) color_space: Option<ColorSpace>,
+    named_color_space_key: Option<u128>,
     pub(crate) cache: Cache,
     pub(crate) interpolate: bool,
     pub(crate) kind: ImageKind,
@@ -38,6 +40,7 @@ impl<'a> ImageXObject<'a> {
         let dict = stream.dict();
         let cache = &context.interpreter_cache.object_cache;
 
+        let mut named_color_space_key = None;
         let (kind, color_space) = if is_stencil_mask(stream) {
             (ImageKind::StencilMask, Some(ColorSpace::device_gray()))
         } else {
@@ -48,9 +51,10 @@ impl<'a> ImageXObject<'a> {
                 .and_then(|c| ColorSpace::new(c, cache))
                 // Against the spec, some producers name color spaces in image XObjects (#1311).
                 .or_else(|| {
-                    cs_obj
-                        .and_then(|c| c.cast::<Name<'_>>())
-                        .and_then(|n| context.get_color_space(resources, &n))
+                    let name = cs_obj?.cast::<Name<'_>>()?;
+                    named_color_space_key = resources.get_color_space(&name).map(|c| c.cache_key());
+
+                    context.get_color_space(resources, &name)
                 });
 
             (ImageKind::Image, color_space)
@@ -60,6 +64,7 @@ impl<'a> ImageXObject<'a> {
             stream,
             kind,
             color_space,
+            named_color_space_key,
             cache,
             &context.settings.warning_sink,
             context.compositing().transfer_function.clone(),
@@ -81,6 +86,7 @@ impl<'a> ImageXObject<'a> {
             stream,
             kind,
             Some(ColorSpace::device_gray()),
+            None,
             cache,
             warning_sink,
             None,
@@ -184,6 +190,7 @@ impl<'a> ImageXObject<'a> {
         stream: &Stream<'a>,
         kind: ImageKind,
         color_space: Option<ColorSpace>,
+        named_color_space_key: Option<u128>,
         cache: &Cache,
         warning_sink: &WarningSinkFn,
         transfer_function: Option<ActiveTransferFunction>,
@@ -203,6 +210,7 @@ impl<'a> ImageXObject<'a> {
             cache: cache.clone(),
             height,
             color_space,
+            named_color_space_key,
             warning_sink: warning_sink.clone(),
             transfer_function,
             interpolate,
@@ -220,7 +228,11 @@ impl<'a> ImageXObject<'a> {
 
 impl CacheKey for ImageXObject<'_> {
     fn cache_key(&self) -> u128 {
-        self.stream.cache_key()
+        hash128(&(
+            self.stream.cache_key(),
+            self.named_color_space_key,
+            self.transfer_function.as_ref().map(CacheKey::cache_key),
+        ))
     }
 }
 
