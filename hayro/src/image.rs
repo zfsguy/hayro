@@ -1,10 +1,11 @@
 use crate::Renderer;
-use crate::image_cache::{CachedImage, ImageKey, ImageLayer};
+use crate::image_cache::{DecodedImage, DecodedKey, ImageLayer, PreparedImage, PreparedKey};
 use crate::resize::{resize_luma, resize_rgb_to_rgba};
 use fearless_simd::{Level, Select, Simd, SimdBase, SimdInto, mask8x32, u8x32, u16x16};
 use hayro_interpret::util::x_y_advances;
 use hayro_interpret::{CacheKey, ImageData, ImageDrawProps, LumaData, Paint};
 use kurbo::{Affine, Point, Rect};
+use std::borrow::Cow;
 use std::rc::Rc;
 use std::sync::Arc;
 use vello_cpu::peniko::{Compose, Fill, ImageQuality, ImageSampler, Mix};
@@ -85,48 +86,18 @@ impl Renderer<'_> {
         stencil_color: Option<[u8; 3]>,
         transform: Affine,
     ) {
-        let (x, y) = x_y_advances(&transform);
-        let target_width = (x.length() * image.width() as f64).ceil() as u32;
-        let target_height = (y.length() * image.height() as f64).ceil() as u32;
-        let target_size = (target_width, target_height);
-        let key = ImageKey {
-            image: image.cache_key(),
-            target_size,
-            stencil_color,
-            force_interpolation: self.global.settings.force_image_interpolation,
-            in_type3_glyph: self.in_type3_glyph,
+        let Some(prepared) = self.prepared_image(image, stencil_color, transform) else {
+            return;
         };
 
-        let cached = self
-            .global
-            .image_cache
-            .borrow()
-            .get(&key, |layer| self.is_reusable(layer, transform));
-        let cached = match cached {
-            Some(cached) => cached,
-            None => {
-                let Some(prepared) =
-                    self.prepare_image(image, target_size, stencil_color, transform)
-                else {
-                    return;
-                };
-                let prepared = Rc::new(prepared);
-                self.global
-                    .image_cache
-                    .borrow_mut()
-                    .insert(key, prepared.clone());
-                prepared
-            }
-        };
-
-        let Some(mask) = &cached.mask else {
-            self.draw_layer(&cached.color, transform);
+        let Some(mask) = &prepared.mask else {
+            self.draw_layer(&prepared.color, transform);
 
             return;
         };
 
         self.ctx.push_layer(None, None, None, None, None);
-        self.draw_layer(&cached.color, transform);
+        self.draw_layer(&prepared.color, transform);
         self.ctx.push_layer(
             None,
             Some(peniko::BlendMode::new(Mix::Normal, Compose::DestIn)),
@@ -177,6 +148,45 @@ impl Renderer<'_> {
         self.ctx.set_paint_transform(Affine::IDENTITY);
     }
 
+    fn prepared_image(
+        &self,
+        image: &hayro_interpret::Image<'_, '_>,
+        stencil_color: Option<[u8; 3]>,
+        transform: Affine,
+    ) -> Option<Rc<PreparedImage>> {
+        let (x, y) = x_y_advances(&transform);
+        let target_width = (x.length() * image.width() as f64).ceil() as u32;
+        let target_height = (y.length() * image.height() as f64).ceil() as u32;
+        let target_size = (target_width, target_height);
+        let key = PreparedKey {
+            decoded: DecodedKey {
+                image: image.cache_key(),
+                force_interpolation: self.global.settings.force_image_interpolation,
+            },
+            target_size,
+            stencil_color,
+            in_type3_glyph: self.in_type3_glyph,
+        };
+
+        let cached = self
+            .global
+            .image_cache
+            .borrow_mut()
+            .get_prepared(&key, |layer| self.is_reusable(layer, transform));
+        if cached.is_some() {
+            return cached;
+        }
+
+        let decoded = self.decoded_image(image, key.decoded, target_size)?;
+        let prepared = Rc::new(self.prepare_image(&decoded, stencil_color, transform));
+        self.global
+            .image_cache
+            .borrow_mut()
+            .insert_prepared(key, prepared.clone());
+
+        Some(prepared)
+    }
+
     // The resized size also depends on the position, which is not part of the key.
     fn is_reusable(&self, layer: &ImageLayer, transform: Affine) -> bool {
         let target = self.resize_target(layer.decoded_size, transform * layer.scale);
@@ -184,193 +194,198 @@ impl Renderer<'_> {
         target.map(|t| t.size) == layer.resized_size
     }
 
-    fn prepare_image(
+    fn decoded_image(
+        &self,
+        image: &hayro_interpret::Image<'_, '_>,
+        key: DecodedKey,
+        target_size: (u32, u32),
+    ) -> Option<Rc<DecodedImage>> {
+        let cached = self
+            .global
+            .image_cache
+            .borrow_mut()
+            .get_decoded(&key, target_size);
+        if cached.is_some() {
+            return cached;
+        }
+
+        let decoded = Rc::new(self.decode_image(image, target_size)?);
+        self.global
+            .image_cache
+            .borrow_mut()
+            .insert_decoded(key, decoded.clone());
+
+        Some(decoded)
+    }
+
+    fn decode_image(
         &self,
         image: &hayro_interpret::Image<'_, '_>,
         target_size: (u32, u32),
-        stencil_color: Option<[u8; 3]>,
-        transform: Affine,
-    ) -> Option<CachedImage> {
-        let mut prepared = None;
+    ) -> Option<DecodedImage> {
+        let level = self.global.level;
+        let force_interpolation = self.global.settings.force_image_interpolation;
+        let mut decoded = None;
 
         match image {
             hayro_interpret::Image::Stencil(s) => s.with_stencil(
                 |stencil, _| {
-                    let color = stencil_color.unwrap_or_default();
-                    let (sx, sy) = stencil.scale_factors;
-                    let scale = Affine::scale_non_uniform(sx as f64, sy as f64);
-
-                    prepared = Some(CachedImage {
-                        color: self.prepare_colored_alpha(color, stencil, transform, scale),
+                    decoded = Some(DecodedImage {
+                        color: ImageData::Luma(stencil),
+                        alpha: None,
                         mask: None,
+                        target_size,
                     });
                 },
                 Some(target_size),
             ),
             hayro_interpret::Image::Raster(r) => r.with_rgba(
-                |image, alpha| {
-                    let (sx, sy) = image.scale_factors();
-                    let scale = Affine::scale_non_uniform(sx as f64, sy as f64);
+                |mut color, alpha| {
+                    let (mask, alpha) = match alpha {
+                        Some(a)
+                            if (a.width, a.height) != (color.width(), color.height())
+                                || (!force_interpolation
+                                    && a.interpolate != color.interpolate()) =>
+                        {
+                            (Some(a), None)
+                        }
+                        alpha => (None, alpha),
+                    };
 
-                    prepared = Some(self.prepare_raster(image, alpha, transform, scale));
+                    if let Some(alpha) = &alpha {
+                        match &mut color {
+                            ImageData::Luma(luma) => {
+                                premultiply_with_alpha::<1>(level, &mut luma.data, &alpha.data);
+                            }
+                            ImageData::Rgb(rgb) => {
+                                premultiply_with_alpha::<3>(level, &mut rgb.data, &alpha.data);
+                            }
+                        }
+                    }
+
+                    decoded = Some(DecodedImage {
+                        color,
+                        alpha,
+                        mask,
+                        target_size,
+                    });
                 },
                 Some(target_size),
             ),
         }
 
-        prepared
+        decoded
+    }
+
+    fn prepare_image(
+        &self,
+        image: &DecodedImage,
+        stencil_color: Option<[u8; 3]>,
+        transform: Affine,
+    ) -> PreparedImage {
+        let color = &image.color;
+        let (sx, sy) = color.scale_factors();
+        let scale = Affine::scale_non_uniform(sx as f64, sy as f64);
+
+        if let (ImageData::Luma(stencil), Some(stencil_color)) = (color, stencil_color) {
+            return PreparedImage {
+                color: self.prepare_colored_alpha(stencil_color, stencil, transform, scale),
+                mask: None,
+            };
+        }
+
+        let mask = image.mask.as_ref().map(|mask| {
+            let mask_scale = scale
+                * Affine::scale_non_uniform(
+                    color.width() as f64 / mask.width as f64,
+                    color.height() as f64 / mask.height as f64,
+                );
+
+            self.prepare_colored_alpha([0; 3], mask, transform, mask_scale)
+        });
+
+        PreparedImage {
+            color: self.prepare_raster(color, image.alpha.as_ref(), transform, scale),
+            mask,
+        }
     }
 
     fn prepare_raster(
         &self,
-        image: ImageData,
-        alpha: Option<LumaData>,
+        image: &ImageData,
+        alpha: Option<&LumaData>,
         transform: Affine,
         scale: Affine,
-    ) -> CachedImage {
-        let force_interpolation = self.global.settings.force_image_interpolation;
-        let interpolate = image.interpolate() || force_interpolation;
+    ) -> ImageLayer {
+        let interpolate = image.interpolate() || self.global.settings.force_image_interpolation;
         let size = (image.width(), image.height());
-
-        let alpha = match alpha {
-            Some(alpha)
-                if (alpha.width, alpha.height) != size
-                    || (alpha.interpolate || force_interpolation) != interpolate =>
-            {
-                let mask_scale = scale
-                    * Affine::scale_non_uniform(
-                        image.width() as f64 / alpha.width as f64,
-                        image.height() as f64 / alpha.height as f64,
-                    );
-
-                return CachedImage {
-                    mask: Some(self.prepare_colored_alpha([0; 3], alpha, transform, mask_scale)),
-                    ..self.prepare_raster(image, None, transform, scale)
-                };
-            }
-            alpha => alpha,
-        };
-
-        let target = self.resize_target(size, transform * scale);
-        let has_alpha = alpha.is_some();
-        let level = self.global.level;
+        let target_size = self.resize_target(size, transform * scale).map(|t| t.size);
 
         // TODO: Pass luma and RGB images on without converting them once `vello_cpu` supports them.
-        let rgba = match (image, alpha) {
-            (ImageData::Luma(luma), None) => {
-                let luma = match target {
-                    Some(target) => resize_luma(level, &luma.data, size, target.size),
-                    None => luma.data,
-                };
+        let mut rgba = match (image, target_size) {
+            (ImageData::Luma(luma), _) => {
+                let luma = self.resized_luma(luma, target_size);
 
                 let mut rgba = vec![0; luma.len() * 4];
-                for (out, g) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(&luma) {
+                for (out, g) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(&*luma) {
                     *out = [*g, *g, *g, 255];
                 }
                 rgba
             }
-            (ImageData::Luma(luma), Some(alpha)) => match target {
-                Some(target) => {
-                    let luma = {
-                        let mut luma = luma.data;
-                        premultiply_with_alpha::<1>(level, &mut luma, &alpha.data);
-                        resize_luma(level, &luma, size, target.size)
-                    };
-                    let resized_alpha = resize_luma(level, &alpha.data, size, target.size);
-                    drop(alpha);
-
-                    luma.iter()
-                        .zip(resized_alpha)
-                        .flat_map(|(g, a)| [*g, *g, *g, a])
-                        .collect()
-                }
-                None => {
-                    let mut rgba = luma
-                        .data
-                        .iter()
-                        .zip(&alpha.data)
-                        .flat_map(|(g, a)| [*g, *g, *g, *a])
-                        .collect::<Vec<_>>();
-                    premultiply_rgba(level, &mut rgba);
-                    rgba
-                }
-            },
-            (ImageData::Rgb(rgb), None) => match target {
-                Some(target) => resize_rgb_to_rgba(level, &rgb.data, size, target.size),
-                None => rgb
-                    .data
-                    .as_chunks::<3>()
-                    .0
-                    .iter()
-                    .flat_map(|rgb| [rgb[0], rgb[1], rgb[2], 255])
-                    .collect(),
-            },
-            (ImageData::Rgb(rgb), Some(alpha)) => match target {
-                Some(target) => {
-                    let mut rgba = {
-                        let mut rgb = rgb.data;
-                        premultiply_with_alpha::<3>(level, &mut rgb, &alpha.data);
-                        resize_rgb_to_rgba(level, &rgb, size, target.size)
-                    };
-                    let resized_alpha = resize_luma(level, &alpha.data, size, target.size);
-                    drop(alpha);
-
-                    for (pixel, alpha) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(resized_alpha)
-                    {
-                        pixel[3] = alpha;
-                    }
-
-                    rgba
-                }
-                None => {
-                    let mut rgba = rgb
-                        .data
-                        .as_chunks::<3>()
-                        .0
-                        .iter()
-                        .zip(alpha.data)
-                        .flat_map(|(rgb, a)| [rgb[0], rgb[1], rgb[2], a])
-                        .collect::<Vec<_>>();
-                    premultiply_rgba(level, &mut rgba);
-                    rgba
-                }
-            },
+            (ImageData::Rgb(rgb), Some(target)) => {
+                resize_rgb_to_rgba(self.global.level, &rgb.data, size, target)
+            }
+            (ImageData::Rgb(rgb), None) => rgb
+                .data
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .flat_map(|rgb| [rgb[0], rgb[1], rgb[2], 255])
+                .collect::<Vec<_>>(),
         };
 
-        CachedImage {
-            color: self.prepare_layer(
-                rgba,
-                size,
-                target.map(|t| t.size),
-                interpolate,
-                has_alpha,
-                scale,
-            ),
-            mask: None,
+        if let Some(alpha) = alpha {
+            let alpha = self.resized_luma(alpha, target_size);
+
+            for (pixel, alpha) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(&*alpha) {
+                pixel[3] = *alpha;
+            }
         }
+
+        self.prepare_layer(rgba, size, target_size, interpolate, alpha.is_some(), scale)
     }
 
     fn prepare_colored_alpha(
         &self,
         color: [u8; 3],
-        alpha: LumaData,
+        alpha: &LumaData,
         transform: Affine,
         scale: Affine,
     ) -> ImageLayer {
         let interpolate = alpha.interpolate || self.global.settings.force_image_interpolation;
         let size = (alpha.width, alpha.height);
-        let target = self.resize_target(size, transform * scale);
-
-        let alpha = match target {
-            Some(target) => resize_luma(self.global.level, &alpha.data, size, target.size),
-            None => alpha.data,
-        };
+        let target_size = self.resize_target(size, transform * scale).map(|t| t.size);
 
         let [r, g, b] = color;
-        let mut rgba = alpha.iter().flat_map(|a| [r, g, b, *a]).collect::<Vec<_>>();
+        let mut rgba = self
+            .resized_luma(alpha, target_size)
+            .iter()
+            .flat_map(|a| [r, g, b, *a])
+            .collect::<Vec<_>>();
         premultiply_rgba(self.global.level, &mut rgba);
 
-        self.prepare_layer(rgba, size, target.map(|t| t.size), interpolate, true, scale)
+        self.prepare_layer(rgba, size, target_size, interpolate, true, scale)
+    }
+
+    fn resized_luma<'a>(&self, luma: &'a LumaData, size: Option<(u32, u32)>) -> Cow<'a, [u8]> {
+        match size {
+            Some(size) => {
+                let from = (luma.width, luma.height);
+
+                Cow::Owned(resize_luma(self.global.level, &luma.data, from, size))
+            }
+            None => Cow::Borrowed(&luma.data),
+        }
     }
 
     fn resize_target(

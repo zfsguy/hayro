@@ -157,7 +157,6 @@ pub fn render_into<'a>(
 
 /// A cache shared across renders of pages from the same PDF.
 // TODO: Allow clearing the cache.
-#[derive(Default)]
 pub struct RenderCache<'a> {
     pub(crate) interpreter_cache: InterpreterCache<'a>,
     pub(crate) outline_cache: RefCell<OutlineCache>,
@@ -169,7 +168,39 @@ pub struct RenderCache<'a> {
 impl<'a> RenderCache<'a> {
     /// Create a new render cache.
     pub fn new() -> Self {
-        Self::default()
+        Self::new_with(CacheSettings::default())
+    }
+
+    /// Create a new render cache with the given settings.
+    pub fn new_with(settings: CacheSettings) -> Self {
+        Self {
+            interpreter_cache: InterpreterCache::default(),
+            outline_cache: RefCell::default(),
+            glyph_cache: RefCell::default(),
+            image_cache: RefCell::new(ImageCache::new(settings.max_image_bytes)),
+            hinting_cache: HintingCache::default(),
+        }
+    }
+}
+
+impl Default for RenderCache<'_> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Settings for a render cache.
+#[derive(Clone, Copy)]
+pub struct CacheSettings {
+    /// The maximum number of bytes to keep decoded and resized images in.
+    pub max_image_bytes: usize,
+}
+
+impl Default for CacheSettings {
+    fn default() -> Self {
+        Self {
+            max_image_bytes: 128 << 20,
+        }
     }
 }
 
