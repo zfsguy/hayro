@@ -5,6 +5,9 @@ use crate::shading::gradient::{ColorLut, function_lut};
 use crate::shading::raster::canvas::{Canvas, bounds};
 use crate::shading::{Patch, ShadingFunction, ShadingType, Triangle};
 use kurbo::{Affine, Point, Rect};
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
+use std::cell::RefCell;
 
 pub(crate) fn draw_mesh(
     canvas: &mut Canvas,
@@ -27,7 +30,7 @@ pub(crate) fn draw_mesh(
                 let colors = Parameter::new(function, corner_colors, pattern);
                 draw_triangles(canvas, &triangles, 0, &colors);
             } else {
-                let colors = Direct { pattern };
+                let colors = Direct::new(pattern);
                 let depth = if colors.is_linear() {
                     0
                 } else {
@@ -51,7 +54,7 @@ pub(crate) fn draw_mesh(
                 let colors = Parameter::new(function, corner_colors, pattern);
                 draw_patches(canvas, &patches, depth, &colors);
             } else {
-                draw_patches(canvas, &patches, depth, &Direct { pattern });
+                draw_patches(canvas, &patches, depth, &Direct::new(pattern));
             }
         }
         _ => {}
@@ -134,19 +137,53 @@ impl MeshColors<1> for Parameter {
     }
 }
 
+const MAX_CACHED_COLORS: usize = 1 << 18;
+
+type ColorCache = FxHashMap<SmallVec<[u8; 4]>, [f32; 4]>;
+
 struct Direct<'a> {
     pattern: &'a EncodedShadingPattern,
+    cache: Option<RefCell<ColorCache>>,
 }
 
-impl Direct<'_> {
+impl<'a> Direct<'a> {
+    fn new(pattern: &'a EncodedShadingPattern) -> Self {
+        Self {
+            pattern,
+            // Other color spaces are cheap enough that looking up colors would be slower.
+            cache: pattern.color_space.is_device_n().then(RefCell::default),
+        }
+    }
+
+    fn cached_color(&self, cache: &RefCell<ColorCache>, components: &[f32]) -> [f32; 4] {
+        let key = self.pattern.color_space.encode_values(components);
+
+        if let Some(color) = cache.borrow().get(&key) {
+            return *color;
+        }
+
+        let color = self.pattern.convert(components);
+        let mut cache = cache.borrow_mut();
+
+        if cache.len() < MAX_CACHED_COLORS {
+            cache.insert(key, color);
+        }
+
+        color
+    }
+
     fn is_linear(&self) -> bool {
         self.pattern.color_space.is_device_gray_or_rgb() && self.pattern.transfer_function.is_none()
     }
 }
 
 impl MeshColors<4> for Direct<'_> {
+    #[inline(always)]
     fn values(&self, components: &[f32]) -> [f32; 4] {
-        self.pattern.convert(components)
+        match &self.cache {
+            Some(cache) => self.cached_color(cache, components),
+            None => self.pattern.convert(components),
+        }
     }
 
     fn shade(&self, values: &[f32; 4]) -> [f32; 4] {
@@ -384,4 +421,48 @@ fn split_cubic([p0, p1, p2, p3]: [Point; 4]) -> ([Point; 4], [Point; 4]) {
     let p0123 = p012.midpoint(p123);
 
     ([p0, p01, p012, p0123], [p0123, p123, p23, p3])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Direct, MeshColors};
+    use crate::cache::Cache;
+    use crate::color::{AlphaColor, ColorSpace};
+    use crate::shading::encode::{EncodedShadingPattern, EncodedShadingType};
+    use hayro_syntax::Pdf;
+    use hayro_syntax::object::{Object, ObjectIdentifier};
+    use hayro_test_support::PdfBuilder;
+    use kurbo::Affine;
+
+    #[test]
+    fn cached_colors_equal_converted_ones() {
+        let builder = PdfBuilder::new()
+            .object(4, "[/DeviceN [/A /B] /DeviceRGB 5 0 R]")
+            .stream(
+                5,
+                "/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1]",
+                "{ 2 copy mul }",
+            );
+        let pdf = Pdf::new(builder.build()).unwrap();
+        let object = pdf
+            .xref()
+            .get::<Object<'_>>(ObjectIdentifier::new(4, 0))
+            .unwrap();
+        let pattern = EncodedShadingPattern {
+            base_transform: Affine::IDENTITY,
+            color_space: ColorSpace::new(object, &Cache::new()).unwrap(),
+            background_color: AlphaColor::TRANSPARENT,
+            shading_type: EncodedShadingType::Dummy,
+            opacity: 0.5,
+            transfer_function: None,
+        };
+        let colors = Direct::new(&pattern);
+
+        for i in (0..=1000).chain(0..=1000) {
+            let t = i as f32 / 1000.0;
+            let components = [t, 1.0 - t * t];
+
+            assert_eq!(colors.values(&components), pattern.convert(&components));
+        }
+    }
 }

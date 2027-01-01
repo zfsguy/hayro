@@ -128,6 +128,10 @@ impl ColorSpace {
         matches!(self.0.as_ref(), ColorSpaceType::Indexed(_))
     }
 
+    pub(crate) fn is_device_n(&self) -> bool {
+        matches!(self.0.as_ref(), ColorSpaceType::DeviceN(_))
+    }
+
     pub(crate) fn is_device_gray_or_rgb(&self) -> bool {
         matches!(
             self.0.as_ref(),
@@ -195,6 +199,30 @@ impl ColorSpace {
         self.convert(&converted, output)
     }
 
+    pub(crate) fn encode_values(&self, input: &[f32]) -> SmallVec<[u8; 4]> {
+        let num_components = self.num_components() as usize;
+
+        let mut input = ColorComponents::from_slice(&input[..input.len().min(num_components)]);
+        if input.len() < num_components {
+            input.extend_from_slice(&self.initial_color()[input.len()..]);
+        }
+
+        if let Some(hival) = self.indexed_hival() {
+            return input
+                .iter()
+                .map(|value| (*value + 0.5).clamp(0.0, hival as f32) as u8)
+                .collect();
+        }
+
+        let ranges = match self.0.as_ref() {
+            ColorSpaceType::ICCBased(icc) if icc.is_lab() => {
+                smallvec![(0.0, 100.0), (-128.0, 127.0), (-128.0, 127.0)]
+            }
+            _ => self.component_ranges(),
+        };
+        encode_components(&input, &ranges)
+    }
+
     pub(crate) fn initial_color(&self) -> ColorComponents {
         match self.0.as_ref() {
             ColorSpaceType::DeviceCmyk(_) => smallvec![0.0, 0.0, 0.0, 1.0],
@@ -218,30 +246,6 @@ impl ColorSpace {
 
     fn new_nested(object: Object<'_>, cache: &Cache, depth: u8) -> Option<Self> {
         Some(Self(Arc::new(ColorSpaceType::new(object, cache, depth)?)))
-    }
-
-    fn encode_values(&self, input: &[f32]) -> SmallVec<[u8; 4]> {
-        let num_components = self.num_components() as usize;
-
-        let mut input = ColorComponents::from_slice(&input[..input.len().min(num_components)]);
-        if input.len() < num_components {
-            input.extend_from_slice(&self.initial_color()[input.len()..]);
-        }
-
-        if let Some(hival) = self.indexed_hival() {
-            return input
-                .iter()
-                .map(|value| (*value + 0.5).clamp(0.0, hival as f32) as u8)
-                .collect();
-        }
-
-        let ranges = match self.0.as_ref() {
-            ColorSpaceType::ICCBased(icc) if icc.is_lab() => {
-                smallvec![(0.0, 100.0), (-128.0, 127.0), (-128.0, 127.0)]
-            }
-            _ => self.component_ranges(),
-        };
-        encode_components(&input, &ranges)
     }
 
     fn is_none(&self) -> bool {
